@@ -19,6 +19,7 @@ import (
 	"github.com/omnichannel/omni-chan-v2/services/storage-service/pkg/jwt"
 	"github.com/omnichannel/omni-chan-v2/services/storage-service/pkg/migrate"
 	"github.com/omnichannel/omni-chan-v2/services/storage-service/pkg/response"
+	"github.com/omnichannel/omni-chan-v2/shared/observability"
 )
 
 func main() {
@@ -30,7 +31,9 @@ func main() {
 		panic(err)
 	}
 
-	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	log := slog.New(observability.WrapLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	shutdownTracing := observability.SetupTracing(ctx, "storage-service", log)
+	defer func() { _ = shutdownTracing(context.Background()) }()
 
 	if err := migrate.Up(cfg.Database.URL, "migrations"); err != nil {
 		log.Error("migration failed", "error", err)
@@ -56,6 +59,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	reg := observability.NewRegistry()
+	observability.Serve(ctx, observability.MetricsAddr("127.0.0.1:9105"), reg, map[string]observability.Check{
+		"postgres": func(ctx context.Context) error { return database.Pool.Ping(ctx) },
+	}, log)
+
 	jwtManager := jwt.NewManager(cfg.JWT.AccessSecret, cfg.JWT.RefreshSecret, cfg.JWT.AccessTTL)
 	storageHandler := handler.NewStorageHandler(store)
 
@@ -67,6 +75,7 @@ func main() {
 	})
 	app.Use(recover.New())
 	app.Use(requestid.New())
+	app.Use(observability.FiberMiddleware(observability.FiberOptions{Metrics: observability.NewHTTPMetrics(reg), Log: log}))
 
 	api := app.Group("/api/v1")
 	api.Get("/health", func(c *fiber.Ctx) error {
